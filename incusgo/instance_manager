@@ -1,0 +1,127 @@
+package incusgo
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+// InstanceManager mirrors Python incus/InstanceManager.py
+
+type InstanceManager struct{ *Client }
+
+type createInstanceSource struct {
+	Type        string `json:"type"`
+	Alias       string `json:"alias,omitempty"`
+	Server      string `json:"server,omitempty"`
+	Protocol    string `json:"protocol,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
+
+type createInstanceReq struct {
+	Name     string               `json:"name"`
+	Source   createInstanceSource `json:"source"`
+	Profiles []string             `json:"profiles"`
+}
+
+func (m *InstanceManager) CreateInstance(ctx context.Context, name string, opts ...CreateOption) (map[string]any, error) {
+	cfg := defaultCreateOptions()
+	for _, o := range opts { o(&cfg) }
+	if cfg.ImageFingerprint == "" && cfg.ImageAlias == "" {
+		cfg.ImageAlias = "ubuntu/22.04"
+	}
+	if len(cfg.Profiles) == 0 { cfg.Profiles = []string{"default"} }
+
+	src := createInstanceSource{Type: "image"}
+	if cfg.ImageFingerprint != "" {
+		src.Fingerprint = cfg.ImageFingerprint
+	} else {
+		src.Alias = cfg.ImageAlias
+		src.Server = cfg.ImageServer
+		src.Protocol = cfg.ImageProtocol
+	}
+	req := createInstanceReq{Name: name, Source: src, Profiles: cfg.Profiles}
+	var out map[string]any
+	if err := m.postJSON(ctx, "/1.0/instances?project="+m.Project, req, &out); err != nil { return nil, err }
+	// Wait for instance to reach Stopped like Python helper
+	_ = m.WaitForState(ctx, name, "Stopped", 180*time.Second, time.Second)
+	return out, nil
+}
+
+func (m *InstanceManager) DeleteInstance(ctx context.Context, name string) error {
+	return m.delete(ctx, "/1.0/instances/"+name+"?project="+m.Project)
+}
+
+func (m *InstanceManager) ListInstances(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	if err := m.getJSON(ctx, "/1.0/instances?project="+m.Project, &out); err != nil { return nil, err }
+	return out, nil
+}
+
+func (m *InstanceManager) StartInstance(ctx context.Context, name string, timeout time.Duration) (map[string]any, error) {
+	if timeout <= 0 { timeout = 120 * time.Second }
+	req := map[string]any{"action":"start","timeout": int(timeout.Seconds()),"force": true}
+	var out map[string]any
+	if err := m.putJSON(ctx, "/1.0/instances/"+name+"/state?project="+m.Project, req, &out); err != nil { return nil, err }
+	if err := m.WaitForState(ctx, name, "Running", timeout, time.Second); err != nil { return nil, err }
+	return out, nil
+}
+
+func (m *InstanceManager) StopInstance(ctx context.Context, name string, timeout time.Duration) (map[string]any, error) {
+	if timeout <= 0 { timeout = 120 * time.Second }
+	req := map[string]any{"action":"stop","timeout": int(timeout.Seconds()),"force": true}
+	var out map[string]any
+	if err := m.putJSON(ctx, "/1.0/instances/"+name+"/state?project="+m.Project, req, &out); err != nil { return nil, err }
+	if err := m.WaitForState(ctx, name, "Stopped", timeout, time.Second); err != nil { return nil, err }
+	return out, nil
+}
+
+func (m *InstanceManager) WaitForState(ctx context.Context, name, target string, timeout, poll time.Duration) error {
+	if timeout <= 0 { timeout = 120 * time.Second }
+	if poll <= 0 { poll = time.Second }
+	deadline := time.Now().Add(timeout)
+	type stateResp struct {
+		Metadata struct{
+			Status string `json:"status"`
+		} `json:"metadata"`
+	}
+	for time.Now().Before(deadline) {
+		var s stateResp
+		err := m.getJSON(ctx, "/1.0/instances/"+name+"/state?project="+m.Project, &s)
+		status := ""
+		if err == nil { status = s.Metadata.Status }
+		if status == target { return nil }
+		time.Sleep(poll)
+	}
+	return fmt.Errorf("timeout waiting for %s to reach state %s", name, target)
+}
+
+// Create options
+
+type CreateOptions struct {
+	ImageAlias       string
+	ImageServer      string
+	ImageProtocol    string
+	ImageFingerprint string
+	Profiles         []string
+}
+
+type CreateOption func(*CreateOptions)
+
+func defaultCreateOptions() CreateOptions {
+	return CreateOptions{ImageAlias: "ubuntu/22.04", ImageServer: "https://images.linuxcontainers.org", ImageProtocol: "simplestreams"}
+}
+
+func WithImageAlias(alias string) CreateOption          { return func(c *CreateOptions){ c.ImageAlias = alias; c.ImageFingerprint = "" } }
+func WithImageFingerprint(fp string) CreateOption       { return func(c *CreateOptions){ c.ImageFingerprint = fp; c.ImageAlias = "" } }
+func WithProfiles(p []string) CreateOption              { return func(c *CreateOptions){ c.Profiles = append([]string{}, p...) } }
+func WithImageServer(server, protocol string) CreateOption { return func(c *CreateOptions){ c.ImageServer = server; c.ImageProtocol = protocol } }
+
+// Utility helpers to decode Incus generic responses
+func AsMap(v any) map[string]any {
+	m := map[string]any{}
+	b, _ := json.Marshal(v)
+	_ = json.Unmarshal(b, &m)
+	return m
+}
